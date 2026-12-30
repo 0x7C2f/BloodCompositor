@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=BloodCompositor
+Comment=Standalone DRM/KMS dynamic tiling Wayland compositor written in Blood
+Exec=bc
+Type=Application
+DesktopNames=BloodCompositor

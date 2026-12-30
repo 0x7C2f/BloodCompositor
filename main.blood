@@ -1,0 +1,205 @@
+namespace bloodcompositor
+
+extern service BcDrm {
+    fn init() -> i32 = "bc_init"
+    fn shutdown() = "bc_shutdown"
+    fn socket_name() -> std.ffi.Ptr<u8> = "bc_socket_name"
+    fn output_w() -> i32 = "bc_output_w"
+    fn output_h() -> i32 = "bc_output_h"
+    fn poll_event(mut out_a: i32, mut out_b: i32) -> i32 = "bc_poll_event"
+    fn client_count() -> i32 = "bc_client_count"
+    fn configure_client(id: i32, x: i32, y: i32, w: i32, h: i32) = "bc_configure_client"
+    fn close_client(id: i32) = "bc_close_client"
+    fn set_focus(id: i32) = "bc_set_focus"
+    fn begin_frame(bg_rgb: u32) -> i32 = "bc_begin_frame"
+    fn draw_border(x: i32, y: i32, w: i32, h: i32, bw: i32, color_rgb: u32) = "bc_draw_border"
+    fn draw_client(id: i32, dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32) = "bc_draw_client"
+    fn end_frame() = "bc_end_frame"
+    fn spawn(prog: std.ffi.CStr) = "bc_spawn"
+}
+
+priv fn apply_layout_to_clients(mut st: LayoutState, out_w: i32, out_h: i32) needs { BcDrm } {
+    relayout(mut st, out_w, out_h)
+    for i in 0u64..st.windows.len() {
+        let w = st.windows[i]
+        if w.workspace == st.active_ws {
+            BcDrm.configure_client(w.id, w.rect.x, w.rect.y, w.rect.w, w.rect.h)
+        }
+    }
+    if st.focused_idx >= 0i32 && st.focused_idx.to_u64() < st.windows.len() {
+        BcDrm.set_focus(st.windows[st.focused_idx.to_u64()].id)
+    } else {
+        BcDrm.set_focus(0i32)
+    }
+}
+
+priv fn render_compositor_frame(st: LayoutState, cfg: BcConfig) needs { BcDrm } {
+    if BcDrm.begin_frame(cfg.bg_color) == 0i32 {
+        return
+    }
+    for i in 0u64..st.windows.len() {
+        let w = st.windows[i]
+        if w.workspace != st.active_ws {
+            continue
+        }
+        let is_focused = i.to_i32() == st.focused_idx
+        let bcol = if is_focused { cfg.active_border } else { cfg.inactive_border }
+        BcDrm.draw_border(w.rect.x, w.rect.y, w.rect.w, w.rect.h, cfg.border_width, bcol)
+        BcDrm.draw_client(w.id, w.rect.x, w.rect.y, w.rect.w, w.rect.h)
+    }
+    BcDrm.end_frame()
+}
+
+priv fn run_compositor() -> u8 needs { std.sys.Host, BcDrm } {
+    let args = std.os.args()
+    let pre = parse_args(args.view_of(), move default_config())
+    if pre.show_help {
+        let _ = std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1u8 }
+        return 0u8
+    }
+    if pre.show_version {
+        let _ = std.sys.Stdio.write_out("bc 0.1.0\n") catch { std.sys.IoError { .. } => return 1u8 }
+        return 0u8
+    }
+    let file_cfg = load_config(pre.config_path)
+    let cfg = parse_args(args.view_of(), move file_cfg)
+    if cfg.check_config {
+        let _ = std.sys.Stdio.write_out("ok: layout=${cfg.layout} inner_gap=${cfg.inner_gap} outer_gap=${cfg.outer_gap} border=${cfg.border_width} terminal=${cfg.terminal}\n") catch { std.sys.IoError { .. } => return 1u8 }
+        return 0u8
+    }
+    if cfg.test_layout {
+        let area = Rect { x: cfg.outer_gap, y: cfg.outer_gap, w: 1920i32 - cfg.outer_gap * 2i32, h: 1080i32 - cfg.outer_gap * 2i32 }
+        let rects = if cfg.layout == "master" {
+            compute_master(3u64, area, cfg.inner_gap, cfg.master_ratio)
+        } else {
+            compute_dwindle(3u64, area, cfg.inner_gap)
+        }
+        for i in 0u64..rects.len() {
+            let r = rects[i]
+            let _ = std.sys.Stdio.write_out("win[$i]: x=${r.x} y=${r.y} w=${r.w} h=${r.h}\n") catch { std.sys.IoError { .. } => return 1u8 }
+        }
+        return 0u8
+    }
+
+    if BcDrm.init() != 0i32 {
+        return 1u8
+    }
+    let out_w = BcDrm.output_w()
+    let out_h = BcDrm.output_h()
+    let st = new_layout_state(cfg)
+    let ev_a: i32 = 0i32
+    let ev_b: i32 = 0i32
+    let dirty = true
+    let running = true
+
+    while running {
+        if dirty {
+            render_compositor_frame(st, cfg)
+            dirty = false
+        }
+        let kind = BcDrm.poll_event(mut ev_a, mut ev_b)
+        match kind {
+            1i32 => { // BC_EV_CLIENT_ADD
+                let slot = WinSlot {
+                    id: ev_a,
+                    workspace: st.active_ws,
+                    floating: false,
+                    rect: Rect { x: cfg.outer_gap, y: cfg.outer_gap, w: out_w - cfg.outer_gap * 2i32, h: out_h - cfg.outer_gap * 2i32 },
+                }
+                st.windows.push(slot)
+                st.focused_idx = (st.windows.len() - 1u64).to_i32()
+                apply_layout_to_clients(mut st, out_w, out_h)
+                dirty = true
+            }
+            2i32 => { // BC_EV_CLIENT_REMOVE
+                if find_window_by_id(st, ev_a) is .Some(idx) {
+                    let next: Vec<WinSlot> = []
+                    for i in 0u64..st.windows.len() {
+                        if i != idx { next.push(st.windows[i]) }
+                    }
+                    st.windows = next
+                    if st.windows.len() == 0u64 {
+                        st.focused_idx = -1i32
+                    } else if st.focused_idx.to_u64() >= st.windows.len() {
+                        st.focused_idx = (st.windows.len() - 1u64).to_i32()
+                    }
+                    apply_layout_to_clients(mut st, out_w, out_h)
+                    dirty = true
+                }
+            }
+            3i32 => { // BC_EV_DAMAGE
+                dirty = true
+            }
+            4i32 => { // BC_EV_ACTION
+                match ev_a {
+                    1i32 => { // SPAWN_TERM
+                        let _ = provide { std.mem.Arena } {
+                            let ct = std.ffi.CStr.from_str(cfg.terminal) catch { std.Malformed { .. } => c"bs" }
+                            BcDrm.spawn(ct)
+                        }
+                    }
+                    2i32 => { // CLOSE
+                        if st.focused_idx >= 0i32 && st.focused_idx.to_u64() < st.windows.len() {
+                            BcDrm.close_client(st.windows[st.focused_idx.to_u64()].id)
+                        }
+                    }
+                    3i32 => { // FOCUS_NEXT
+                        cycle_focus(mut st, 1i32)
+                        apply_layout_to_clients(mut st, out_w, out_h)
+                        dirty = true
+                    }
+                    4i32 => { // FOCUS_PREV
+                        cycle_focus(mut st, -1i32)
+                        apply_layout_to_clients(mut st, out_w, out_h)
+                        dirty = true
+                    }
+                    5i32 => { // TOGGLE_LAYOUT
+                        st.mode = if st.mode == "dwindle" { "master" } else { "dwindle" }
+                        apply_layout_to_clients(mut st, out_w, out_h)
+                        dirty = true
+                    }
+                    6i32 => { // TOGGLE_FLOAT
+                        if st.focused_idx >= 0i32 && st.focused_idx.to_u64() < st.windows.len() {
+                            let fi = st.focused_idx.to_u64()
+                            let w = st.windows[fi]
+                            w.floating = !w.floating
+                            st.windows[fi] = w
+                            apply_layout_to_clients(mut st, out_w, out_h)
+                            dirty = true
+                        }
+                    }
+                    7i32 => { // WS_SWITCH
+                        st.active_ws = ev_b.to_u8()
+                        cycle_focus(mut st, 0i32)
+                        apply_layout_to_clients(mut st, out_w, out_h)
+                        dirty = true
+                    }
+                    8i32 => { // WS_MOVE
+                        if st.focused_idx >= 0i32 && st.focused_idx.to_u64() < st.windows.len() {
+                            let fi = st.focused_idx.to_u64()
+                            let w = st.windows[fi]
+                            w.workspace = ev_b.to_u8()
+                            st.windows[fi] = w
+                            cycle_focus(mut st, 0i32)
+                            apply_layout_to_clients(mut st, out_w, out_h)
+                            dirty = true
+                        }
+                    }
+                    9i32 => { running = false } // QUIT
+                    _ => {}
+                }
+            }
+            5i32 => { running = false } // BC_EV_QUIT
+            _ => {}
+        }
+    }
+
+    BcDrm.shutdown()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, BcDrm } {
+        run_compositor()
+    }
+}

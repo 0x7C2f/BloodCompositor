@@ -1,0 +1,47 @@
+Package {
+    name: "bloodcompositor"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "bloodcompositor.main"
+    ffi: Ffi {
+        symbols: [
+            "bc_init",
+            "bc_shutdown",
+            "bc_socket_name",
+            "bc_output_w",
+            "bc_output_h",
+            "bc_poll_event",
+            "bc_client_count",
+            "bc_configure_client",
+            "bc_close_client",
+            "bc_set_focus",
+            "bc_begin_frame",
+            "bc_draw_border",
+            "bc_draw_client",
+            "bc_end_frame",
+            "bc_spawn",
+        ]
+        linux: Link {
+            c_sources: [
+                "native/bc_drm.c",
+                "native/xdg-shell-protocol.c",
+            ]
+            include_dirs: [
+                "native",
+            ]
+            c_flags: [
+                "-std=c11",
+                "-I/usr/include/libdrm",
+            ]
+            libs: [
+                "wayland-server",
+                "drm",
+                "input",
+                "udev",
+                "seat",
+                "xkbcommon",
+                "m",
+            ]
+        }
+    }
+}

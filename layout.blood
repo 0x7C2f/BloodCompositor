@@ -1,0 +1,173 @@
+namespace bloodcompositor
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinSlot {
+    pub id: i32
+    pub workspace: u8
+    pub floating: bool
+    pub rect: Rect
+}
+
+pub struct LayoutState {
+    pub active_ws: u8
+    pub focused_idx: i32
+    pub mode: str
+    pub master_ratio: f64
+    pub inner_gap: i32
+    pub outer_gap: i32
+    pub border_width: i32
+    pub windows: Vec<WinSlot>
+}
+
+pub fn new_layout_state(cfg: BcConfig) -> LayoutState {
+    LayoutState {
+        active_ws: 1u8,
+        focused_idx: -1i32,
+        mode: cfg.layout.clone(),
+        master_ratio: cfg.master_ratio,
+        inner_gap: cfg.inner_gap,
+        outer_gap: cfg.outer_gap,
+        border_width: cfg.border_width,
+        windows: [],
+    }
+}
+
+pub fn compute_dwindle(count: u64, area: Rect, gap: i32) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    if count == 0u64 {
+        return out
+    }
+    let rem = area
+    for i in 0u64..count {
+        if i + 1u64 == count {
+            out.push(rem)
+            break
+        }
+        if rem.w >= rem.h {
+            let half = (rem.w - gap) / 2i32
+            let w0 = if half < 1i32 { 1i32 } else { half }
+            out.push(Rect { x: rem.x, y: rem.y, w: w0, h: rem.h })
+            rem = Rect { x: rem.x + w0 + gap, y: rem.y, w: rem.w - w0 - gap, h: rem.h }
+        } else {
+            let half = (rem.h - gap) / 2i32
+            let h0 = if half < 1i32 { 1i32 } else { half }
+            out.push(Rect { x: rem.x, y: rem.y, w: rem.w, h: h0 })
+            rem = Rect { x: rem.x, y: rem.y + h0 + gap, w: rem.w, h: rem.h - h0 - gap }
+        }
+    }
+    out
+}
+
+pub fn compute_master(count: u64, area: Rect, gap: i32, ratio: f64) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    if count == 0u64 {
+        return out
+    }
+    if count == 1u64 {
+        out.push(area)
+        return out
+    }
+    let mw = ((area.w - gap).to_f64() * ratio).to_i32()
+    let master_w = if mw < 100i32 { 100i32 } else { mw }
+    let stack_x = area.x + master_w + gap
+    let stack_w = area.w - master_w - gap
+    out.push(Rect { x: area.x, y: area.y, w: master_w, h: area.h })
+
+    let sc = count - 1u64
+    let total_gaps = gap * (sc.to_i32() - 1i32)
+    let sh = (area.h - total_gaps) / sc.to_i32()
+    let sy = area.y
+    for i in 0u64..sc {
+        let h_i = if i + 1u64 == sc { (area.y + area.h) - sy } else { sh }
+        out.push(Rect { x: stack_x, y: sy, w: stack_w, h: h_i })
+        sy += h_i + gap
+    }
+    out
+}
+
+pub fn relayout(mut st: LayoutState, out_w: i32, out_h: i32) {
+    let area = Rect {
+        x: st.outer_gap,
+        y: st.outer_gap,
+        w: if out_w - st.outer_gap * 2i32 > 1i32 { out_w - st.outer_gap * 2i32 } else { 1i32 },
+        h: if out_h - st.outer_gap * 2i32 > 1i32 { out_h - st.outer_gap * 2i32 } else { 1i32 },
+    }
+    let tiled_idxs: Vec<u64> = []
+    for i in 0u64..st.windows.len() {
+        let w = st.windows[i]
+        if w.workspace == st.active_ws && !w.floating {
+            tiled_idxs.push(i)
+        }
+    }
+    if tiled_idxs.len() == 0u64 {
+        return
+    }
+    let rects = if st.mode == "master" {
+        compute_master(tiled_idxs.len(), area, st.inner_gap, st.master_ratio)
+    } else {
+        compute_dwindle(tiled_idxs.len(), area, st.inner_gap)
+    }
+    for i in 0u64..tiled_idxs.len() {
+        let wi = tiled_idxs[i]
+        let slot = st.windows[wi]
+        slot.rect = rects[i]
+        st.windows[wi] = slot
+    }
+}
+
+pub fn find_window_by_id(st: LayoutState, id: i32) -> Option<u64> {
+    for i in 0u64..st.windows.len() {
+        if st.windows[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn cycle_focus(mut st: LayoutState, delta: i32) {
+    let vis: Vec<u64> = []
+    for i in 0u64..st.windows.len() {
+        if st.windows[i].workspace == st.active_ws {
+            vis.push(i)
+        }
+    }
+    if vis.len() == 0u64 {
+        st.focused_idx = -1i32
+        return
+    }
+    let pos: i32 = 0i32
+    for i in 0u64..vis.len() {
+        if vis[i].to_i32() == st.focused_idx {
+            pos = i.to_i32()
+            break
+        }
+    }
+    let n = vis.len().to_i32()
+    let next = ((pos + delta) % n + n) % n
+    st.focused_idx = vis[next.to_u64()].to_i32()
+}
+
+test "dwindle splits recursively with gaps" {
+    let rects = compute_dwindle(3u64, Rect { x: 10i32, y: 10i32, w: 980i32, h: 580i32 }, 8i32)
+    assert rects.len() == 3u64
+    assert rects[0u64].x == 10i32
+    assert rects[0u64].w == 486i32
+    assert rects[1u64].x == 504i32
+    assert rects[2u64].y > rects[1u64].y
+}
+
+test "master layout puts one master and splits stack" {
+    let rects = compute_master(3u64, Rect { x: 0i32, y: 0i32, w: 1000i32, h: 600i32 }, 10i32, 0.5)
+    assert rects.len() == 3u64
+    assert rects[0u64].w == 495i32
+    assert rects[1u64].x == 505i32
+    assert rects[2u64].y == 305i32
+}

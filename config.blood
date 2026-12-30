@@ -1,0 +1,196 @@
+namespace bloodcompositor
+
+pub struct BcConfig {
+    layout: str
+    inner_gap: i32
+    outer_gap: i32
+    border_width: i32
+    active_border: u32
+    inactive_border: u32
+    bg_color: u32
+    master_ratio: f64
+    terminal: str
+    config_path: str
+    check_config: bool
+    test_layout: bool
+    show_help: bool
+    show_version: bool
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+pub fn parse_hex_color(spec: str) -> Option<u32> {
+    let s = spec.trim()
+    let raw = if s.starts_with("#") { s[1u64..s.len()].clone() } else { s.clone() }
+    if raw.len() != 6u64 { return .None }
+    let .Some(r1) = hex_nibble(raw.byte(0u64)) else { return .None }
+    let .Some(r2) = hex_nibble(raw.byte(1u64)) else { return .None }
+    let .Some(g1) = hex_nibble(raw.byte(2u64)) else { return .None }
+    let .Some(g2) = hex_nibble(raw.byte(3u64)) else { return .None }
+    let .Some(b1) = hex_nibble(raw.byte(4u64)) else { return .None }
+    let .Some(b2) = hex_nibble(raw.byte(5u64)) else { return .None }
+    let r = ((r1 * 16u8) + r2).to_u32()
+    let g = ((g1 * 16u8) + g2).to_u32()
+    let b = ((b1 * 16u8) + b2).to_u32()
+    .Some((r << 16u32) | (g << 8u32) | b)
+}
+
+pub fn default_config() -> BcConfig {
+    BcConfig {
+        layout: "dwindle",
+        inner_gap: 8i32,
+        outer_gap: 12i32,
+        border_width: 2i32,
+        active_border: 0x00dc2626u32,
+        inactive_border: 0x0027272au32,
+        bg_color: 0x000b0b0eu32,
+        master_ratio: 0.55,
+        terminal: "bs",
+        config_path: "",
+        check_config: false,
+        test_layout: false,
+        show_help: false,
+        show_version: false,
+    }
+}
+
+pub fn parse_config_text(text: str, move base: BcConfig) -> BcConfig {
+    let cfg = base
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = line.find("=") catch { NotFound => continue }
+        let key = line[0u64..eq].trim()
+        let val = line[(eq + 1u64)..line.len()].trim()
+        if val.is_empty() { continue }
+        match key {
+            "layout" => {
+                if val == "dwindle" || val == "master" {
+                    cfg.layout = val
+                }
+            }
+            "inner_gap" => {
+                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                if n >= 0i64 && n <= 64i64 { cfg.inner_gap = n.to_i32() }
+            }
+            "outer_gap" => {
+                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                if n >= 0i64 && n <= 128i64 { cfg.outer_gap = n.to_i32() }
+            }
+            "border_width" => {
+                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                if n >= 0i64 && n <= 16i64 { cfg.border_width = n.to_i32() }
+            }
+            "active_border" => {
+                if parse_hex_color(val) is .Some(c) { cfg.active_border = c }
+            }
+            "inactive_border" => {
+                if parse_hex_color(val) is .Some(c) { cfg.inactive_border = c }
+            }
+            "bg" => {
+                if parse_hex_color(val) is .Some(c) { cfg.bg_color = c }
+            }
+            "master_ratio" => {
+                let r = std.num.parse_f64(val) catch { Malformed { .. } => 0.0 }
+                if r >= 0.25 && r <= 0.80 { cfg.master_ratio = r }
+            }
+            "terminal" => { cfg.terminal = val }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn load_config(explicit: str) -> BcConfig needs { std.sys.Env, std.sys.Fs } {
+    let base = default_config()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let p1 = if !explicit.is_empty() { explicit.clone() } else { std.path.join(home, ".config/bloodcompositor/config") }
+    let p2 = std.path.join(home, ".bcrc")
+    let path = if std.sys.Fs.exists(p1) catch { std.sys.IoError { .. } => false } {
+        p1
+    } else if explicit.is_empty() && (std.sys.Fs.exists(p2) catch { std.sys.IoError { .. } => false }) {
+        p2
+    } else {
+        return base
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return base
+        std.Malformed { .. } => return base
+    }
+    parse_config_text(text, move base)
+}
+
+pub fn parse_args(args: [str], move base: BcConfig) -> BcConfig {
+    let cfg = base
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+            i += 1u64
+        } else if a == "-V" || a == "--version" {
+            cfg.show_version = true
+            i += 1u64
+        } else if a == "--check-config" {
+            cfg.check_config = true
+            i += 1u64
+        } else if a == "--test-layout" {
+            cfg.test_layout = true
+            i += 1u64
+        } else if a == "--config" && i + 1u64 < args.len() {
+            cfg.config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--layout" && i + 1u64 < args.len() {
+            let l = args[i + 1u64]
+            if l == "dwindle" || l == "master" { cfg.layout = l.clone() }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+pub fn help_text() -> str {
+    """
+    bc (BloodCompositor 0.1.0) - standalone DRM/KMS Wayland compositor
+
+    Usage:
+      bc [options]
+
+    Options:
+      --config <path>          Config file (default: ~/.config/bloodcompositor/config or ~/.bcrc)
+      --layout <dwindle|master> Initial tiling layout (default: dwindle)
+      --check-config           Validate config and exit
+      --test-layout            Print sample layout rectangles and exit
+      -V, --version            Print version and exit
+      -h, --help               Print this help and exit
+
+    Keybindings (Super = Mod4):
+      Super + Return           Launch terminal (default: bs)
+      Super + Q                Close focused window
+      Super + J / K            Focus next / previous window
+      Super + L                Toggle dwindle / master layout
+      Super + V                Toggle floating on focused window
+      Super + 1..9             Switch workspace
+      Super + Shift + 1..9     Move focused window to workspace
+      Super + Shift + E        Exit BloodCompositor
+      Ctrl + Alt + F1..F12     Switch VT
+    """
+}
+
+test "parse_config_text and parse_hex_color" {
+    assert parse_hex_color("#dc2626") == .Some(0x00dc2626u32)
+    assert parse_hex_color("bad").is_none()
+    let cfg = parse_config_text("layout=master\ninner_gap=6\nouter_gap=10\nborder_width=3\nmaster_ratio=0.6\nterminal=foot\n", move default_config())
+    assert cfg.layout == "master"
+    assert cfg.inner_gap == 6i32
+    assert cfg.outer_gap == 10i32
+    assert cfg.border_width == 3i32
+    assert cfg.terminal == "foot"
+}
