@@ -60,6 +60,8 @@ typedef struct {
     struct wl_resource *xdg_toplevel;
     struct wl_resource *pending_buf;
     struct wl_resource *current_buf;
+    struct wl_resource *kb_res;
+    struct wl_resource *ptr_res;
     struct wl_listener surface_destroy;
     int x, y, w, h;
 } BcClient;
@@ -99,9 +101,11 @@ typedef struct {
 
     struct wl_display *display;
     char socket_name[64];
-    struct wl_resource *focused_kb;
-    struct wl_resource *seat_res;
-    struct wl_resource *kb_res;
+    int keymap_fd;
+    uint32_t keymap_size;
+    int32_t cursor_x;
+    int32_t cursor_y;
+    int hovered_client_id;
 
     BcClient clients[MAX_CLIENTS];
     int next_client_id;
@@ -426,15 +430,76 @@ static void bind_wm_base(struct wl_client *cl, void *data, uint32_t ver, uint32_
     if (r) wl_resource_set_implementation(r, &g_wm_base_iface, NULL, NULL);
 }
 
+static BcClient *find_client_by_wl_client(struct wl_client *cl) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g.clients[i].active && g.clients[i].surface &&
+            wl_resource_get_client(g.clients[i].surface) == cl) {
+            return &g.clients[i];
+        }
+    }
+    return NULL;
+}
+
+static void send_kb_keymap(struct wl_resource *kb) {
+    if (!g.xkb_keymap) return;
+    char *str = xkb_keymap_get_as_string(g.xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!str) return;
+    uint32_t size = (uint32_t)strlen(str) + 1u;
+    int fd = memfd_create("bc-keymap", MFD_CLOEXEC);
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)size) == 0) {
+            void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (map != MAP_FAILED) {
+                memcpy(map, str, size);
+                munmap(map, size);
+                wl_keyboard_send_keymap(kb, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
+            }
+        }
+        close(fd);
+    }
+    free(str);
+    if (wl_resource_get_version(kb) >= 4) {
+        wl_keyboard_send_repeat_info(kb, 30, 350);
+    }
+}
+
+static void send_kb_modifiers(struct wl_resource *kb) {
+    if (!kb || !g.xkb_state) return;
+    uint32_t dep = xkb_state_serialize_mods(g.xkb_state, XKB_STATE_MODS_DEPRESSED);
+    uint32_t lat = xkb_state_serialize_mods(g.xkb_state, XKB_STATE_MODS_LATCHED);
+    uint32_t loc = xkb_state_serialize_mods(g.xkb_state, XKB_STATE_MODS_LOCKED);
+    uint32_t grp = xkb_state_serialize_layout(g.xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    wl_keyboard_send_modifiers(kb, wl_display_next_serial(g.display), dep, lat, loc, grp);
+}
+
+static void seat_get_ptr(struct wl_client *cl, struct wl_resource *res, uint32_t id) {
+    uint32_t ver = wl_resource_get_version(res);
+    struct wl_resource *ptr = wl_resource_create(cl, &wl_pointer_interface, ver < 5 ? ver : 5, id);
+    if (!ptr) { wl_client_post_no_memory(cl); return; }
+    BcClient *c = find_client_by_wl_client(cl);
+    if (c) c->ptr_res = ptr;
+}
+
 static void seat_get_kb(struct wl_client *cl, struct wl_resource *res, uint32_t id) {
-    (void)res;
-    struct wl_resource *kb = wl_resource_create(cl, &wl_keyboard_interface, 5, id);
+    uint32_t ver = wl_resource_get_version(res);
+    struct wl_resource *kb = wl_resource_create(cl, &wl_keyboard_interface, ver < 5 ? ver : 5, id);
     if (!kb) { wl_client_post_no_memory(cl); return; }
-    g.kb_res = kb;
+    send_kb_keymap(kb);
+    BcClient *c = find_client_by_wl_client(cl);
+    if (c) {
+        c->kb_res = kb;
+        if (c->id == g.focused_client_id && c->surface) {
+            struct wl_array keys;
+            wl_array_init(&keys);
+            wl_keyboard_send_enter(kb, wl_display_next_serial(g.display), c->surface, &keys);
+            wl_array_release(&keys);
+            send_kb_modifiers(kb);
+        }
+    }
 }
 
 static const struct wl_seat_interface g_seat_iface = {
-    .get_pointer = (void *)xdg_tl_noop,
+    .get_pointer = seat_get_ptr,
     .get_keyboard = seat_get_kb,
     .get_touch = (void *)xdg_tl_noop,
     .release = xdg_tl_noop,
@@ -445,8 +510,7 @@ static void bind_seat(struct wl_client *cl, void *data, uint32_t ver, uint32_t i
     struct wl_resource *r = wl_resource_create(cl, &wl_seat_interface, ver < 5 ? ver : 5, id);
     if (!r) return;
     wl_resource_set_implementation(r, &g_seat_iface, NULL, NULL);
-    wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_KEYBOARD);
-    g.seat_res = r;
+    wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
 }
 
 static void bind_output(struct wl_client *cl, void *data, uint32_t ver, uint32_t id) {
@@ -483,6 +547,8 @@ int32_t bc_init(void) {
         return -3;
     }
 
+    g.cursor_x = g.mode.hdisplay / 2;
+    g.cursor_y = g.mode.vdisplay / 2;
     g.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     g.xkb_keymap = xkb_keymap_new_from_names(g.xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (g.xkb_keymap) g.xkb_state = xkb_state_new(g.xkb_keymap);
@@ -566,9 +632,66 @@ static void handle_key_event(struct libinput_event_keyboard *kev) {
             }
         }
     }
-    if (g.kb_res) {
+    BcClient *fc = find_client_by_id(g.focused_client_id);
+    if (fc && fc->kb_res) {
+        send_kb_modifiers(fc->kb_res);
         uint32_t serial = wl_display_next_serial(g.display);
-        wl_keyboard_send_key(g.kb_res, serial, 0, key, st == LIBINPUT_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+        wl_keyboard_send_key(fc->kb_res, serial, 0, key, st == LIBINPUT_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+    }
+}
+
+static BcClient *client_at(int32_t x, int32_t y) {
+    for (int i = MAX_CLIENTS - 1; i >= 0; i--) {
+        BcClient *c = &g.clients[i];
+        if (c->active && x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static void handle_pointer_motion(struct libinput_event_pointer *pev) {
+    double dx = libinput_event_pointer_get_dx(pev);
+    double dy = libinput_event_pointer_get_dy(pev);
+    g.cursor_x += (int32_t)dx;
+    g.cursor_y += (int32_t)dy;
+    if (g.cursor_x < 0) g.cursor_x = 0;
+    if (g.cursor_y < 0) g.cursor_y = 0;
+    if (g.cursor_x >= g.mode.hdisplay) g.cursor_x = g.mode.hdisplay - 1;
+    if (g.cursor_y >= g.mode.vdisplay) g.cursor_y = g.mode.vdisplay - 1;
+
+    BcClient *hit = client_at(g.cursor_x, g.cursor_y);
+    int hit_id = hit ? hit->id : 0;
+    if (hit_id != g.hovered_client_id) {
+        BcClient *prev = find_client_by_id(g.hovered_client_id);
+        if (prev && prev->ptr_res && prev->surface) {
+            wl_pointer_send_leave(prev->ptr_res, wl_display_next_serial(g.display), prev->surface);
+            if (wl_resource_get_version(prev->ptr_res) >= 5) wl_pointer_send_frame(prev->ptr_res);
+        }
+        if (hit && hit->ptr_res && hit->surface) {
+            wl_fixed_t lx = wl_fixed_from_int(g.cursor_x - hit->x);
+            wl_fixed_t ly = wl_fixed_from_int(g.cursor_y - hit->y);
+            wl_pointer_send_enter(hit->ptr_res, wl_display_next_serial(g.display), hit->surface, lx, ly);
+            if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
+        }
+        g.hovered_client_id = hit_id;
+    } else if (hit && hit->ptr_res) {
+        wl_fixed_t lx = wl_fixed_from_int(g.cursor_x - hit->x);
+        wl_fixed_t ly = wl_fixed_from_int(g.cursor_y - hit->y);
+        wl_pointer_send_motion(hit->ptr_res, 0, lx, ly);
+        if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
+    }
+    ev_push(BC_EV_DAMAGE, 0, 0);
+}
+
+static void handle_pointer_button(struct libinput_event_pointer *pev) {
+    uint32_t btn = libinput_event_pointer_get_button(pev);
+    enum libinput_button_state st = libinput_event_pointer_get_button_state(pev);
+    BcClient *hit = client_at(g.cursor_x, g.cursor_y);
+    if (hit && hit->ptr_res) {
+        wl_pointer_send_button(hit->ptr_res, wl_display_next_serial(g.display), 0, btn,
+            st == LIBINPUT_BUTTON_STATE_PRESSED ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+        if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
     }
 }
 
@@ -599,8 +722,13 @@ int32_t bc_poll_event(int32_t *out_a, int32_t *out_b) {
             libinput_dispatch(g.libinput);
             struct libinput_event *ev;
             while ((ev = libinput_get_event(g.libinput)) != NULL) {
-                if (libinput_event_get_type(ev) == LIBINPUT_EVENT_KEYBOARD_KEY) {
+                enum libinput_event_type t = libinput_event_get_type(ev);
+                if (t == LIBINPUT_EVENT_KEYBOARD_KEY) {
                     handle_key_event(libinput_event_get_keyboard_event(ev));
+                } else if (t == LIBINPUT_EVENT_POINTER_MOTION) {
+                    handle_pointer_motion(libinput_event_get_pointer_event(ev));
+                } else if (t == LIBINPUT_EVENT_POINTER_BUTTON) {
+                    handle_pointer_button(libinput_event_get_pointer_event(ev));
                 }
                 libinput_event_destroy(ev);
             }
@@ -643,7 +771,20 @@ void bc_close_client(int32_t id) {
 }
 
 void bc_set_focus(int32_t id) {
+    if (id == g.focused_client_id) return;
+    BcClient *prev = find_client_by_id(g.focused_client_id);
+    if (prev && prev->kb_res && prev->surface) {
+        wl_keyboard_send_leave(prev->kb_res, wl_display_next_serial(g.display), prev->surface);
+    }
     g.focused_client_id = id;
+    BcClient *next = find_client_by_id(id);
+    if (next && next->kb_res && next->surface) {
+        struct wl_array keys;
+        wl_array_init(&keys);
+        wl_keyboard_send_enter(next->kb_res, wl_display_next_serial(g.display), next->surface, &keys);
+        wl_array_release(&keys);
+        send_kb_modifiers(next->kb_res);
+    }
 }
 
 static void fill_rect(DrmBuf *b, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
@@ -704,9 +845,26 @@ void bc_draw_client(int32_t id, int32_t dst_x, int32_t dst_y, int32_t dst_w, int
     wl_shm_buffer_end_access(sb);
 }
 
+static void draw_cursor(DrmBuf *b, int32_t cx, int32_t cy) {
+    static const uint8_t shape[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 5, 4, 3, 2 };
+    uint32_t stride_px = b->pitch / 4;
+    for (int32_t dy = 0; dy < 12; dy++) {
+        int32_t py = cy + dy;
+        if (py < 0 || py >= b->height) continue;
+        uint32_t *row = b->pixels + (size_t)py * stride_px;
+        for (int32_t dx = 0; dx < shape[dy]; dx++) {
+            int32_t px = cx + dx;
+            if (px < 0 || px >= b->width) continue;
+            int is_edge = (dx == 0 || dx == shape[dy] - 1 || dy == 0 || dy == 11);
+            row[px] = is_edge ? 0x00fafafaU : 0x00dc2626U;
+        }
+    }
+}
+
 void bc_end_frame(void) {
     if (g.active_buf < 0) return;
     DrmBuf *b = &g.bufs[g.active_buf];
+    draw_cursor(b, g.cursor_x, g.cursor_y);
     drmModePageFlip(g.drm_fd, g.crtc_id, b->fb_id, 0, NULL);
     g.cur_buf = g.active_buf ^ 1;
     g.active_buf = -1;
