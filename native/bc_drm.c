@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
@@ -60,8 +61,8 @@ typedef struct {
     struct wl_resource *xdg_toplevel;
     struct wl_resource *pending_buf;
     struct wl_resource *current_buf;
-    struct wl_resource *kb_res;
-    struct wl_resource *ptr_res;
+    struct wl_resource *frame_cbs[4];
+    int drawn;
     struct wl_listener surface_destroy;
     int x, y, w, h;
 } BcClient;
@@ -77,8 +78,17 @@ typedef struct {
 } DrmBuf;
 
 typedef struct {
+    struct wl_client *wlc;
+    struct wl_resource *kb;
+    struct wl_resource *ptr;
+} BcDev;
+
+typedef struct {
     struct libseat *seat;
     int seat_active;
+    int flip_pending;
+    int want_redraw;
+    int modeset_needed;
     int drm_fd;
     int drm_dev_id;
     uint32_t conn_id;
@@ -107,6 +117,7 @@ typedef struct {
     int32_t cursor_y;
     int hovered_client_id;
 
+    BcDev devs[MAX_CLIENTS];
     BcClient clients[MAX_CLIENTS];
     int next_client_id;
     int focused_client_id;
@@ -119,6 +130,7 @@ typedef struct {
 
 static BcState g;
 static volatile sig_atomic_t g_sig_quit = 0;
+static void page_flip_handler(int fd, unsigned int seq, unsigned int sec, unsigned int usec, void *data);
 
 static void on_sig(int sig) {
     (void)sig;
@@ -137,7 +149,10 @@ static void ev_push(int32_t kind, int32_t a, int32_t b) {
 static void seat_enable(struct libseat *seat, void *userdata) {
     (void)seat; (void)userdata;
     g.seat_active = 1;
+    g.flip_pending = 0;
+    g.modeset_needed = 1;
     if (g.libinput) libinput_resume(g.libinput);
+    ev_push(BC_EV_DAMAGE, 0, 0);
 }
 
 static void seat_disable(struct libseat *seat, void *userdata) {
@@ -301,29 +316,76 @@ static void surf_damage(struct wl_client *cl, struct wl_resource *res, int32_t x
     (void)cl; (void)res; (void)x; (void)y; (void)w; (void)h;
 }
 
+static uint32_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000));
+}
+
 static void surf_commit(struct wl_client *cl, struct wl_resource *res) {
     (void)cl;
     BcClient *c = find_client_by_surface(res);
-    if (c && c->pending_buf) {
-        if (c->current_buf) wl_buffer_send_release(c->current_buf);
+    if (!c) return;
+    int has_cb = 0;
+    for (int i = 0; i < 4; i++) if (c->frame_cbs[i]) has_cb = 1;
+    int new_buf = 0;
+    if (c->pending_buf) {
+        if (c->current_buf && c->current_buf != c->pending_buf) {
+            wl_buffer_send_release(c->current_buf);
+        }
         c->current_buf = c->pending_buf;
         c->pending_buf = NULL;
-        ev_push(BC_EV_DAMAGE, c->id, 0);
+        new_buf = 1;
     }
+    if (new_buf || has_cb) ev_push(BC_EV_DAMAGE, c->id, 0);
 }
 
-static void surf_noop(struct wl_client *cl, struct wl_resource *res) { (void)cl; (void)res; }
+static void surf_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void surf_set_region(struct wl_client *cl, struct wl_resource *res, struct wl_resource *region) {
+    (void)cl; (void)res; (void)region;
+}
+
+static void surf_set_int(struct wl_client *cl, struct wl_resource *res, int32_t v) {
+    (void)cl; (void)res; (void)v;
+}
+
+static void frame_cb_destroyed(struct wl_resource *res) {
+    struct wl_resource **slot = (struct wl_resource **)wl_resource_get_user_data(res);
+    if (slot && *slot == res) *slot = NULL;
+}
+
+static void surf_frame(struct wl_client *cl, struct wl_resource *res, uint32_t cb_id) {
+    struct wl_resource *cb = wl_resource_create(cl, &wl_callback_interface, 1, cb_id);
+    if (!cb) { wl_client_post_no_memory(cl); return; }
+    BcClient *c = find_client_by_surface(res);
+    if (c) {
+        for (int i = 0; i < 4; i++) {
+            if (!c->frame_cbs[i]) {
+                c->frame_cbs[i] = cb;
+                wl_resource_set_implementation(cb, NULL, &c->frame_cbs[i], frame_cb_destroyed);
+                return;
+            }
+        }
+    }
+    wl_resource_set_implementation(cb, NULL, NULL, NULL);
+    wl_callback_send_done(cb, now_ms());
+    wl_resource_destroy(cb);
+}
 
 static const struct wl_surface_interface g_surf_iface = {
-    .destroy = surf_noop,
+    .destroy = surf_destroy_req,
     .attach = surf_attach,
     .damage = surf_damage,
-    .frame = (void *)surf_noop,
-    .set_opaque_region = (void *)surf_noop,
-    .set_input_region = (void *)surf_noop,
+    .frame = surf_frame,
+    .set_opaque_region = surf_set_region,
+    .set_input_region = surf_set_region,
     .commit = surf_commit,
-    .set_buffer_transform = (void *)surf_noop,
-    .set_buffer_scale = (void *)surf_noop,
+    .set_buffer_transform = surf_set_int,
+    .set_buffer_scale = surf_set_int,
     .damage_buffer = surf_damage,
 };
 
@@ -344,10 +406,26 @@ static void comp_create_surface(struct wl_client *cl, struct wl_resource *res, u
     }
 }
 
+static void region_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void region_rect(struct wl_client *cl, struct wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)cl; (void)res; (void)x; (void)y; (void)w; (void)h;
+}
+
+static const struct wl_region_interface g_region_iface = {
+    .destroy = region_destroy_req,
+    .add = region_rect,
+    .subtract = region_rect,
+};
+
 static void comp_create_region(struct wl_client *cl, struct wl_resource *res, uint32_t id) {
     (void)res;
     struct wl_resource *r = wl_resource_create(cl, &wl_region_interface, 1, id);
     if (!r) { wl_client_post_no_memory(cl); return; }
+    wl_resource_set_implementation(r, &g_region_iface, NULL, NULL);
 }
 
 static const struct wl_compositor_interface g_comp_iface = {
@@ -363,8 +441,27 @@ static void bind_compositor(struct wl_client *cl, void *data, uint32_t ver, uint
 
 static void xdg_tl_noop(struct wl_client *cl, struct wl_resource *res) { (void)cl; (void)res; }
 
+static void xdgtl_destroy(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    BcClient *c = (BcClient *)wl_resource_get_user_data(res);
+    if (c && c->xdg_toplevel == res) c->xdg_toplevel = NULL;
+    wl_resource_destroy(res);
+}
+
+static void xdgsurf_destroy(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    BcClient *c = (BcClient *)wl_resource_get_user_data(res);
+    if (c && c->xdg_surface == res) c->xdg_surface = NULL;
+    wl_resource_destroy(res);
+}
+
+static void wmbase_destroy(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
 static const struct xdg_toplevel_interface g_xdg_tl_iface = {
-    .destroy = xdg_tl_noop,
+    .destroy = xdgtl_destroy,
     .set_parent = (void *)xdg_tl_noop,
     .set_title = (void *)xdg_tl_noop,
     .set_app_id = (void *)xdg_tl_noop,
@@ -398,7 +495,7 @@ static void xdg_surf_ack_configure(struct wl_client *cl, struct wl_resource *res
 }
 
 static const struct xdg_surface_interface g_xdg_surf_iface = {
-    .destroy = xdg_tl_noop,
+    .destroy = xdgsurf_destroy,
     .get_toplevel = xdg_surf_get_toplevel,
     .get_popup = (void *)xdg_tl_noop,
     .set_window_geometry = (void *)xdg_tl_noop,
@@ -418,7 +515,7 @@ static void wm_pong(struct wl_client *cl, struct wl_resource *res, uint32_t seri
 }
 
 static const struct xdg_wm_base_interface g_wm_base_iface = {
-    .destroy = xdg_tl_noop,
+    .destroy = wmbase_destroy,
     .create_positioner = (void *)xdg_tl_noop,
     .get_xdg_surface = wm_get_xdg_surface,
     .pong = wm_pong,
@@ -430,14 +527,49 @@ static void bind_wm_base(struct wl_client *cl, void *data, uint32_t ver, uint32_
     if (r) wl_resource_set_implementation(r, &g_wm_base_iface, NULL, NULL);
 }
 
-static BcClient *find_client_by_wl_client(struct wl_client *cl) {
+static BcDev *dev_for(struct wl_client *cl, int create) {
+    BcDev *free_slot = NULL;
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g.clients[i].active && g.clients[i].surface &&
-            wl_resource_get_client(g.clients[i].surface) == cl) {
-            return &g.clients[i];
-        }
+        if (g.devs[i].wlc == cl) return &g.devs[i];
+        if (!g.devs[i].wlc && !free_slot) free_slot = &g.devs[i];
+    }
+    if (create && free_slot) {
+        free_slot->wlc = cl;
+        free_slot->kb = NULL;
+        free_slot->ptr = NULL;
+        return free_slot;
     }
     return NULL;
+}
+
+static struct wl_resource *client_kb(BcClient *c) {
+    if (!c || !c->surface) return NULL;
+    BcDev *d = dev_for(wl_resource_get_client(c->surface), 0);
+    return d ? d->kb : NULL;
+}
+
+static struct wl_resource *client_ptr(BcClient *c) {
+    if (!c || !c->surface) return NULL;
+    BcDev *d = dev_for(wl_resource_get_client(c->surface), 0);
+    return d ? d->ptr : NULL;
+}
+
+static void dev_kb_destroyed(struct wl_resource *res) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g.devs[i].kb == res) {
+            g.devs[i].kb = NULL;
+            if (!g.devs[i].ptr) g.devs[i].wlc = NULL;
+        }
+    }
+}
+
+static void dev_ptr_destroyed(struct wl_resource *res) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g.devs[i].ptr == res) {
+            g.devs[i].ptr = NULL;
+            if (!g.devs[i].kb) g.devs[i].wlc = NULL;
+        }
+    }
 }
 
 static void send_kb_keymap(struct wl_resource *kb) {
@@ -472,29 +604,48 @@ static void send_kb_modifiers(struct wl_resource *kb) {
     wl_keyboard_send_modifiers(kb, wl_display_next_serial(g.display), dep, lat, loc, grp);
 }
 
+static void dev_release_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void ptr_set_cursor(struct wl_client *cl, struct wl_resource *res, uint32_t serial, struct wl_resource *surf, int32_t hx, int32_t hy) {
+    (void)cl; (void)res; (void)serial; (void)surf; (void)hx; (void)hy;
+}
+
+static const struct wl_pointer_interface g_ptr_iface = {
+    .set_cursor = ptr_set_cursor,
+    .release = dev_release_req,
+};
+
+static const struct wl_keyboard_interface g_kb_iface = {
+    .release = dev_release_req,
+};
+
 static void seat_get_ptr(struct wl_client *cl, struct wl_resource *res, uint32_t id) {
     uint32_t ver = wl_resource_get_version(res);
     struct wl_resource *ptr = wl_resource_create(cl, &wl_pointer_interface, ver < 5 ? ver : 5, id);
     if (!ptr) { wl_client_post_no_memory(cl); return; }
-    BcClient *c = find_client_by_wl_client(cl);
-    if (c) c->ptr_res = ptr;
+    wl_resource_set_implementation(ptr, &g_ptr_iface, NULL, dev_ptr_destroyed);
+    BcDev *d = dev_for(cl, 1);
+    if (d) d->ptr = ptr;
 }
 
 static void seat_get_kb(struct wl_client *cl, struct wl_resource *res, uint32_t id) {
     uint32_t ver = wl_resource_get_version(res);
     struct wl_resource *kb = wl_resource_create(cl, &wl_keyboard_interface, ver < 5 ? ver : 5, id);
     if (!kb) { wl_client_post_no_memory(cl); return; }
+    wl_resource_set_implementation(kb, &g_kb_iface, NULL, dev_kb_destroyed);
+    BcDev *d = dev_for(cl, 1);
+    if (d) d->kb = kb;
     send_kb_keymap(kb);
-    BcClient *c = find_client_by_wl_client(cl);
-    if (c) {
-        c->kb_res = kb;
-        if (c->id == g.focused_client_id && c->surface) {
-            struct wl_array keys;
-            wl_array_init(&keys);
-            wl_keyboard_send_enter(kb, wl_display_next_serial(g.display), c->surface, &keys);
-            wl_array_release(&keys);
-            send_kb_modifiers(kb);
-        }
+    BcClient *fc = find_client_by_id(g.focused_client_id);
+    if (fc && fc->surface && wl_resource_get_client(fc->surface) == cl) {
+        struct wl_array keys;
+        wl_array_init(&keys);
+        wl_keyboard_send_enter(kb, wl_display_next_serial(g.display), fc->surface, &keys);
+        wl_array_release(&keys);
+        send_kb_modifiers(kb);
     }
 }
 
@@ -502,7 +653,7 @@ static const struct wl_seat_interface g_seat_iface = {
     .get_pointer = seat_get_ptr,
     .get_keyboard = seat_get_kb,
     .get_touch = (void *)xdg_tl_noop,
-    .release = xdg_tl_noop,
+    .release = dev_release_req,
 };
 
 static void bind_seat(struct wl_client *cl, void *data, uint32_t ver, uint32_t id) {
@@ -511,6 +662,7 @@ static void bind_seat(struct wl_client *cl, void *data, uint32_t ver, uint32_t i
     if (!r) return;
     wl_resource_set_implementation(r, &g_seat_iface, NULL, NULL);
     wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    if (wl_resource_get_version(r) >= 2) wl_seat_send_name(r, "seat0");
 }
 
 static void bind_output(struct wl_client *cl, void *data, uint32_t ver, uint32_t id) {
@@ -633,10 +785,11 @@ static void handle_key_event(struct libinput_event_keyboard *kev) {
         }
     }
     BcClient *fc = find_client_by_id(g.focused_client_id);
-    if (fc && fc->kb_res) {
-        send_kb_modifiers(fc->kb_res);
+    struct wl_resource *fkb = client_kb(fc);
+    if (fkb) {
+        send_kb_modifiers(fkb);
         uint32_t serial = wl_display_next_serial(g.display);
-        wl_keyboard_send_key(fc->kb_res, serial, 0, key, st == LIBINPUT_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+        wl_keyboard_send_key(fkb, serial, now_ms(), key, st == LIBINPUT_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
     }
 }
 
@@ -664,22 +817,25 @@ static void handle_pointer_motion(struct libinput_event_pointer *pev) {
     int hit_id = hit ? hit->id : 0;
     if (hit_id != g.hovered_client_id) {
         BcClient *prev = find_client_by_id(g.hovered_client_id);
-        if (prev && prev->ptr_res && prev->surface) {
-            wl_pointer_send_leave(prev->ptr_res, wl_display_next_serial(g.display), prev->surface);
-            if (wl_resource_get_version(prev->ptr_res) >= 5) wl_pointer_send_frame(prev->ptr_res);
+        struct wl_resource *pptr = client_ptr(prev);
+        if (pptr && prev->surface) {
+            wl_pointer_send_leave(pptr, wl_display_next_serial(g.display), prev->surface);
+            if (wl_resource_get_version(pptr) >= 5) wl_pointer_send_frame(pptr);
         }
-        if (hit && hit->ptr_res && hit->surface) {
+        struct wl_resource *hptr = client_ptr(hit);
+        if (hptr && hit->surface) {
             wl_fixed_t lx = wl_fixed_from_int(g.cursor_x - hit->x);
             wl_fixed_t ly = wl_fixed_from_int(g.cursor_y - hit->y);
-            wl_pointer_send_enter(hit->ptr_res, wl_display_next_serial(g.display), hit->surface, lx, ly);
-            if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
+            wl_pointer_send_enter(hptr, wl_display_next_serial(g.display), hit->surface, lx, ly);
+            if (wl_resource_get_version(hptr) >= 5) wl_pointer_send_frame(hptr);
         }
         g.hovered_client_id = hit_id;
-    } else if (hit && hit->ptr_res) {
+    } else if (hit && client_ptr(hit)) {
+        struct wl_resource *hptr = client_ptr(hit);
         wl_fixed_t lx = wl_fixed_from_int(g.cursor_x - hit->x);
         wl_fixed_t ly = wl_fixed_from_int(g.cursor_y - hit->y);
-        wl_pointer_send_motion(hit->ptr_res, 0, lx, ly);
-        if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
+        wl_pointer_send_motion(hptr, now_ms(), lx, ly);
+        if (wl_resource_get_version(hptr) >= 5) wl_pointer_send_frame(hptr);
     }
     ev_push(BC_EV_DAMAGE, 0, 0);
 }
@@ -688,10 +844,11 @@ static void handle_pointer_button(struct libinput_event_pointer *pev) {
     uint32_t btn = libinput_event_pointer_get_button(pev);
     enum libinput_button_state st = libinput_event_pointer_get_button_state(pev);
     BcClient *hit = client_at(g.cursor_x, g.cursor_y);
-    if (hit && hit->ptr_res) {
-        wl_pointer_send_button(hit->ptr_res, wl_display_next_serial(g.display), 0, btn,
+    struct wl_resource *bptr = client_ptr(hit);
+    if (bptr) {
+        wl_pointer_send_button(bptr, wl_display_next_serial(g.display), now_ms(), btn,
             st == LIBINPUT_BUTTON_STATE_PRESSED ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
-        if (wl_resource_get_version(hit->ptr_res) >= 5) wl_pointer_send_frame(hit->ptr_res);
+        if (wl_resource_get_version(bptr) >= 5) wl_pointer_send_frame(bptr);
     }
 }
 
@@ -705,18 +862,27 @@ int32_t bc_poll_event(int32_t *out_a, int32_t *out_b) {
         return e.kind;
     }
 
-    struct pollfd pfds[3];
+    struct pollfd pfds[4];
     pfds[0].fd = wl_event_loop_get_fd(wl_display_get_event_loop(g.display));
     pfds[0].events = POLLIN;
     pfds[1].fd = g.libinput ? libinput_get_fd(g.libinput) : -1;
     pfds[1].events = POLLIN;
     pfds[2].fd = libseat_get_fd(g.seat);
     pfds[2].events = POLLIN;
+    pfds[3].fd = g.drm_fd;
+    pfds[3].events = POLLIN;
 
     wl_display_flush_clients(g.display);
-    int rc = poll(pfds, 3, 16);
+    int rc = poll(pfds, 4, 16);
     if (rc > 0) {
         if (pfds[2].revents & POLLIN) libseat_dispatch(g.seat, 0);
+        if (pfds[3].revents & POLLIN) {
+            drmEventContext dctx;
+            memset(&dctx, 0, sizeof(dctx));
+            dctx.version = 2;
+            dctx.page_flip_handler = page_flip_handler;
+            drmHandleEvent(g.drm_fd, &dctx);
+        }
         if (pfds[0].revents & POLLIN) wl_event_loop_dispatch(wl_display_get_event_loop(g.display), 0);
         if (g.libinput && (pfds[1].revents & POLLIN)) {
             libinput_dispatch(g.libinput);
@@ -773,17 +939,19 @@ void bc_close_client(int32_t id) {
 void bc_set_focus(int32_t id) {
     if (id == g.focused_client_id) return;
     BcClient *prev = find_client_by_id(g.focused_client_id);
-    if (prev && prev->kb_res && prev->surface) {
-        wl_keyboard_send_leave(prev->kb_res, wl_display_next_serial(g.display), prev->surface);
+    struct wl_resource *pkb = client_kb(prev);
+    if (pkb && prev->surface) {
+        wl_keyboard_send_leave(pkb, wl_display_next_serial(g.display), prev->surface);
     }
     g.focused_client_id = id;
     BcClient *next = find_client_by_id(id);
-    if (next && next->kb_res && next->surface) {
+    struct wl_resource *nkb = client_kb(next);
+    if (nkb && next->surface) {
         struct wl_array keys;
         wl_array_init(&keys);
-        wl_keyboard_send_enter(next->kb_res, wl_display_next_serial(g.display), next->surface, &keys);
+        wl_keyboard_send_enter(nkb, wl_display_next_serial(g.display), next->surface, &keys);
         wl_array_release(&keys);
-        send_kb_modifiers(next->kb_res);
+        send_kb_modifiers(nkb);
     }
 }
 
@@ -800,9 +968,18 @@ static void fill_rect(DrmBuf *b, int32_t x, int32_t y, int32_t w, int32_t h, uin
 }
 
 int32_t bc_begin_frame(uint32_t bg_rgb) {
-    if (!g.seat_active || g.drm_fd < 0) return 0;
+    if (!g.seat_active || g.drm_fd < 0 || g.flip_pending) return 0;
+    if (g.modeset_needed) {
+        DrmBuf *cb = &g.bufs[g.cur_buf];
+        if (drmModeSetCrtc(g.drm_fd, g.crtc_id, cb->fb_id, 0, 0, &g.conn_id, 1, &g.mode) == 0) {
+            g.modeset_needed = 0;
+        } else {
+            return 0;
+        }
+    }
     DrmBuf *b = &g.bufs[g.cur_buf];
     g.active_buf = g.cur_buf;
+    for (int i = 0; i < MAX_CLIENTS; i++) g.clients[i].drawn = 0;
     fill_rect(b, 0, 0, b->width, b->height, bg_rgb & 0x00FFFFFFu);
     return 1;
 }
@@ -820,7 +997,9 @@ void bc_draw_border(int32_t x, int32_t y, int32_t w, int32_t h, int32_t bw, uint
 void bc_draw_client(int32_t id, int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h) {
     if (g.active_buf < 0) return;
     BcClient *c = find_client_by_id(id);
-    if (!c || !c->current_buf) return;
+    if (!c) return;
+    c->drawn = 1;
+    if (!c->current_buf) return;
     struct wl_shm_buffer *sb = wl_shm_buffer_get(c->current_buf);
     if (!sb) return;
     DrmBuf *b = &g.bufs[g.active_buf];
@@ -861,12 +1040,32 @@ static void draw_cursor(DrmBuf *b, int32_t cx, int32_t cy) {
     }
 }
 
+static void page_flip_handler(int fd, unsigned int seq, unsigned int sec, unsigned int usec, void *data) {
+    (void)fd; (void)seq; (void)sec; (void)usec; (void)data;
+    g.flip_pending = 0;
+    uint32_t t = now_ms();
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        BcClient *c = &g.clients[i];
+        if (!c->active || !c->drawn) continue;
+        for (int k = 0; k < 4; k++) {
+            struct wl_resource *cb = c->frame_cbs[k];
+            if (cb) {
+                c->frame_cbs[k] = NULL;
+                wl_callback_send_done(cb, t);
+                wl_resource_destroy(cb);
+            }
+        }
+    }
+}
+
 void bc_end_frame(void) {
     if (g.active_buf < 0) return;
     DrmBuf *b = &g.bufs[g.active_buf];
     draw_cursor(b, g.cursor_x, g.cursor_y);
-    drmModePageFlip(g.drm_fd, g.crtc_id, b->fb_id, 0, NULL);
-    g.cur_buf = g.active_buf ^ 1;
+    if (drmModePageFlip(g.drm_fd, g.crtc_id, b->fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
+        g.flip_pending = 1;
+        g.cur_buf = g.active_buf ^ 1;
+    }
     g.active_buf = -1;
 }
 

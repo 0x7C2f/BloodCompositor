@@ -33,9 +33,9 @@ priv fn apply_layout_to_clients(mut st: LayoutState, out_w: i32, out_h: i32) nee
     }
 }
 
-priv fn render_compositor_frame(st: LayoutState, cfg: BcConfig) needs { BcDrm } {
+priv fn render_compositor_frame(st: LayoutState, cfg: BcConfig) -> bool needs { BcDrm } {
     if BcDrm.begin_frame(cfg.bg_color) == 0i32 {
-        return
+        return false
     }
     for i in 0u64..st.windows.len() {
         let w = st.windows[i]
@@ -48,6 +48,7 @@ priv fn render_compositor_frame(st: LayoutState, cfg: BcConfig) needs { BcDrm } 
         BcDrm.draw_client(w.id, w.rect.x, w.rect.y, w.rect.w, w.rect.h)
     }
     BcDrm.end_frame()
+    true
 }
 
 priv fn run_compositor() -> u8 needs { std.sys.Host, BcDrm } {
@@ -94,8 +95,9 @@ priv fn run_compositor() -> u8 needs { std.sys.Host, BcDrm } {
 
     while running {
         if dirty {
-            render_compositor_frame(st, cfg)
-            dirty = false
+            if render_compositor_frame(st, cfg) {
+                dirty = false
+            }
         }
         let kind = BcDrm.poll_event(mut ev_a, mut ev_b)
         match kind {

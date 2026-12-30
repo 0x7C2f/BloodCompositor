@@ -75,15 +75,15 @@ pub fn parse_config_text(text: str, move base: BcConfig) -> BcConfig {
                 }
             }
             "inner_gap" => {
-                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                let n = std.num.parse_i64(val) catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
                 if n >= 0i64 && n <= 64i64 { cfg.inner_gap = n.to_i32() }
             }
             "outer_gap" => {
-                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                let n = std.num.parse_i64(val) catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
                 if n >= 0i64 && n <= 128i64 { cfg.outer_gap = n.to_i32() }
             }
             "border_width" => {
-                let n = std.num.parse_i64(val) catch { _ => -1i64 }
+                let n = std.num.parse_i64(val) catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
                 if n >= 0i64 && n <= 16i64 { cfg.border_width = n.to_i32() }
             }
             "active_border" => {

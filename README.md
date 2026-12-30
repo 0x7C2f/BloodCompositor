@@ -3,7 +3,7 @@
 A standalone DRM/KMS dynamic tiling Wayland compositor written in [Blood](https://blood-lang.org) (`0.0.26`).
 
 ## Features
-- Standalone DRM/KMS output via `libdrm` + `libseat` (works with `seatd` and `systemd-logind`) — no `wlroots` dependency
+- Standalone DRM/KMS output via `libdrm` + `libseat` (works with `seatd` and `systemd-logind`), no `wlroots` dependency
 - `wayland-server` + `xdg-shell` + `wl_shm` software compositing
 - Dynamic **dwindle** and **master** tiling layouts with gaps, floating toggle, and 9 workspaces
 - Blood crimson theme defaults (`#dc2626` active border, `#27272a` inactive border, `#0b0b0e` background)
